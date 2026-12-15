@@ -6,8 +6,8 @@
 [WARNING DPL-0404] Macro b1 is placed but not fixed; treating it as fixed during legalization. Mark it FIXED to silence this warning.
 [INFO DPL-0006] Core area: 716992.51 um^2
 [INFO DPL-0007] Movable instances area: 3.31 um^2
-[INFO DPL-0008] Fixed instances area within core: 0.00 um^2
-[INFO DPL-0009] Utilization: 0.0%
+[INFO DPL-0008] Fixed instances area within core: 10000.00 um^2
+[INFO DPL-0009] Utilization: 1.4%
 [INFO DPL-0005] Diamond search max displacement: +/- 500 sites horizontally, +/- 100 rows vertically.
 [INFO DPL-1102] Legalizing using negotiation legalizer.
 [INFO DPL-1103] Negotiation base search window: +/-20 sites horizontally, +/-5 rows vertically 

@@ -19,10 +19,12 @@
 #include "detailed_orient.h"
 #include "dpl/Opendp.h"
 #include "infrastructure/Coordinates.h"
+#include "infrastructure/Grid.h"
 #include "infrastructure/architecture.h"
 #include "infrastructure/detailed_segment.h"
 #include "odb/db.h"
 #include "odb/dbTransform.h"
+#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "util/journal.h"
 #include "util/symmetry.h"
@@ -159,14 +161,11 @@ void DetailedMgr::findBlockages(const bool includeRouteBlockages)
   // Determine the single height segments and blockages.
   blockages_.resize(numSingleHeightRows_);
 
+  const odb::Rect core = grid_->getCore();
   for (Node* nd : fixedCells_) {
     if (nd->isTerminal()) {
       continue;
     }
-    DbuX xmin = std::max(arch_->getMinX(), nd->getLeft());
-    DbuX xmax = std::min(arch_->getMaxX(), nd->getRight());
-    const DbuY ymin = std::max(arch_->getMinY(), nd->getBottom());
-    const DbuY ymax = std::min(arch_->getMaxY(), nd->getTop());
 
     // HACK!  So a fixed cell might split a row into multiple
     // segments.  However, I don't take into account the
@@ -178,20 +177,58 @@ void DetailedMgr::findBlockages(const bool includeRouteBlockages)
     // cell and "no other cell" on either the left or the
     // right.  This might solve the problem since it will
     // make the blockage wider.
-    int pad_left = arch_->getCellSpacing(nullptr, nd);
-    int pad_right = arch_->getCellSpacing(nd, nullptr);
+    const int pad_left = arch_->getCellSpacing(nullptr, nd);
+    const int pad_right = arch_->getCellSpacing(nd, nullptr);
 
-    for (int r = 0; r < numSingleHeightRows_; r++) {
-      const DbuY yb = arch_->getRow(r)->getBottom();
-      const DbuY yt = arch_->getRow(r)->getTop();
-
-      if (ymin < yt && ymax > yb) {
-        blockages_[r].emplace_back(xmin,
-                                   xmax,
-                                   DbuX{pad_left},
-                                   DbuX{pad_right},
-                                   BlockageType::FixedInstance);
+    auto add_blockage_rect = [&](const DbuX rect_xmin,
+                                 const DbuX rect_xmax,
+                                 const DbuY rect_ymin,
+                                 const DbuY rect_ymax) {
+      const DbuX xmin = std::max(arch_->getMinX(), rect_xmin);
+      const DbuX xmax = std::min(arch_->getMaxX(), rect_xmax);
+      const DbuY ymin = std::max(arch_->getMinY(), rect_ymin);
+      const DbuY ymax = std::min(arch_->getMaxY(), rect_ymax);
+      if (xmin >= xmax || ymin >= ymax) {
+        return;
       }
+      for (int r = 0; r < numSingleHeightRows_; r++) {
+        const DbuY yb = arch_->getRow(r)->getBottom();
+        const DbuY yt = arch_->getRow(r)->getTop();
+
+        if (ymin < yt && ymax > yb) {
+          blockages_[r].emplace_back(xmin,
+                                     xmax,
+                                     DbuX{pad_left},
+                                     DbuX{pad_right},
+                                     BlockageType::FixedInstance);
+        }
+      }
+    };
+
+    // A rectilinear fixed instance blocks only its OVERLAP obstruction rects,
+    // leaving its notches open for standard-cell segments.
+    bool have_overlap_obs = false;
+    if (odb::dbInst* inst = nd->getDbInst(); inst != nullptr) {
+      const odb::dbTransform xfm = inst->getTransform();
+      for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
+        odb::dbTechLayer* layer = obs->getTechLayer();
+        if (layer == nullptr
+            || layer->getType() != odb::dbTechLayerType::Value::OVERLAP) {
+          continue;
+        }
+        have_overlap_obs = true;
+        odb::Rect rect = obs->getBox();
+        xfm.apply(rect);
+        rect.moveDelta(-core.xMin(), -core.yMin());
+        add_blockage_rect(DbuX{rect.xMin()},
+                          DbuX{rect.xMax()},
+                          DbuY{rect.yMin()},
+                          DbuY{rect.yMax()});
+      }
+    }
+    if (!have_overlap_obs) {
+      add_blockage_rect(
+          nd->getLeft(), nd->getRight(), nd->getBottom(), nd->getTop());
     }
   }
 

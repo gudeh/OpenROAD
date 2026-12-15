@@ -174,22 +174,27 @@ void Opendp::detailedPlacement(const int max_displacement_x,
                      * static_cast<int64_t>(node->getHeight().v);
       }
     }
-    // Area of fixed instances (macros, pads, endcaps, ...) clipped to the
+    // Area of fixed instances (macros, endcaps, tapcells, ...) clipped to the
     // core: only the part that overlaps the core blocks placement sites. A
-    // rectilinear instance blocks only its OVERLAP obstruction rects.
-    using boost::polygon::operators::operator+=;
-    int64_t fixed_area = 0;
+    // rectilinear instance blocks only its OVERLAP obstruction rects, and a
+    // single block-wide union deduplicates both intra-macro and inter-instance
+    // overlaps. Iterating block_->getInsts() (rather than network_->getNodes())
+    // keeps macros sitting in cut-row cutouts inside core_, while skipping
+    // non-core-auto-placeable instances (COVER/PAD/RING) and including PLACED
+    // macros forced fixed via DPL-0404.
+    std::vector<boost::polygon::rectangle_data<int>> fixed_rects;
     for (odb::dbInst* inst : block_->getInsts()) {
-      if (!inst->isFixed()) {
+      if (!inst->getMaster()->isCoreAutoPlaceable()) {
+        continue;
+      }
+      if (!inst->isFixed() && !(inst->isBlock() && inst->isPlaced())) {
         continue;
       }
       const odb::Rect bbox = inst->getBBox()->getBox();
-      if (!bbox.intersects(core_)) {
+      if (!bbox.overlaps(core_)) {
         continue;
       }
       bool have_overlap_obs = false;
-      // OVERLAP rects may overlap each other; count their union once.
-      boost::polygon::polygon_90_set_data<int> outline;
       const odb::dbTransform xfm = inst->getTransform();
       for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
         odb::dbTechLayer* layer = obs->getTechLayer();
@@ -202,16 +207,19 @@ void Opendp::detailedPlacement(const int max_displacement_x,
         xfm.apply(rect);
         if (rect.overlaps(core_)) {
           const odb::Rect clipped = rect.intersect(core_);
-          outline += boost::polygon::rectangle_data<int>(
+          fixed_rects.emplace_back(
               clipped.xMin(), clipped.yMin(), clipped.xMax(), clipped.yMax());
         }
       }
-      if (have_overlap_obs) {
-        fixed_area += boost::polygon::area(outline);
-      } else {
-        fixed_area += bbox.intersect(core_).area();
+      if (!have_overlap_obs) {
+        const odb::Rect clipped = bbox.intersect(core_);
+        fixed_rects.emplace_back(
+            clipped.xMin(), clipped.yMin(), clipped.xMax(), clipped.yMax());
       }
     }
+    boost::polygon::polygon_90_set_data<int> fixed_outline;
+    fixed_outline.insert(fixed_rects.begin(), fixed_rects.end());
+    const int64_t fixed_area = boost::polygon::area(fixed_outline);
 
     const int64_t used_area = inst_area + fixed_area;
     const double utilization = core_area > 0

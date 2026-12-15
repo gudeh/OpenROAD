@@ -1413,6 +1413,47 @@ void PlacerBase::initInstsForUnusableSites()
       continue;
     }
 
+    // A rectilinear fixed instance was omitted from nonPlaceInsts_ in init()
+    // regardless of its group, so its OVERLAP rects must block sites in every
+    // region they intersect.
+    const std::vector<Rect> overlap_rects = getRectilinearOverlapRects(db_inst);
+    if (!overlap_rects.empty()) {
+      const Rect halo = inst->isMacro() && db_inst->getHalo() != nullptr
+                            ? db_inst->getTransformedHalo()
+                            : Rect(0, 0, 0, 0);
+      for (const Rect& rect : overlap_rects) {
+        const Rect blocked(rect.xMin() - halo.xMin(),
+                           rect.yMin() - halo.yMin(),
+                           rect.xMax() + halo.xMax(),
+                           rect.yMax() + halo.yMax());
+        if (!blocked.overlaps(region_bbox_)) {
+          continue;
+        }
+        const Rect clipped = blocked.intersect(region_bbox_);
+        const std::pair<int, int> pairX = getMinMaxIdx(clipped.xMin(),
+                                                       clipped.xMax(),
+                                                       region_bbox_.xMin(),
+                                                       siteSizeX_,
+                                                       0,
+                                                       siteCountX);
+        const std::pair<int, int> pairY = getMinMaxIdx(clipped.yMin(),
+                                                       clipped.yMax(),
+                                                       region_bbox_.yMin(),
+                                                       siteSizeY_,
+                                                       0,
+                                                       siteCountY);
+        for (int i = pairX.first; i < pairX.second; i++) {
+          for (int j = pairY.first; j < pairY.second; j++) {
+            // Preserve FixedInst sites already counted in nonPlaceInstsArea_.
+            if (siteGrid[(j * siteCountX) + i] != FixedInst) {
+              siteGrid[(j * siteCountX) + i] = Blocked;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
     odb::dbGroup* db_inst_group = db_inst->getGroup();
     if (group_ == nullptr) {
       if (db_inst_group
@@ -1424,33 +1465,6 @@ void PlacerBase::initInstsForUnusableSites()
           || db_inst_group->getType() == odb::dbGroupType::VISUAL_DEBUG) {
         continue;
       }
-    }
-
-    const std::vector<Rect> overlap_rects = getRectilinearOverlapRects(db_inst);
-    if (!overlap_rects.empty()) {
-      const Rect halo = inst->isMacro() && db_inst->getHalo() != nullptr
-                            ? db_inst->getTransformedHalo()
-                            : Rect(0, 0, 0, 0);
-      for (const Rect& rect : overlap_rects) {
-        std::pair<int, int> pairX = getMinMaxIdx(rect.xMin() - halo.xMin(),
-                                                 rect.xMax() + halo.xMax(),
-                                                 region_bbox_.xMin(),
-                                                 siteSizeX_,
-                                                 0,
-                                                 siteCountX);
-        std::pair<int, int> pairY = getMinMaxIdx(rect.yMin() - halo.yMin(),
-                                                 rect.yMax() + halo.yMax(),
-                                                 region_bbox_.yMin(),
-                                                 siteSizeY_,
-                                                 0,
-                                                 siteCountY);
-        for (int i = pairX.first; i < pairX.second; i++) {
-          for (int j = pairY.first; j < pairY.second; j++) {
-            siteGrid[(j * siteCountX) + i] = Blocked;
-          }
-        }
-      }
-      continue;
     }
 
     if (inst->isMacro() && inst->dbInst()->getHalo() != nullptr) {

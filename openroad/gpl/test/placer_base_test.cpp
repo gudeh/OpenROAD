@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026, The OpenROAD Authors
 
+#include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -379,6 +380,193 @@ TEST_F(PinDensityAdjust, MovableMacroLeavesCellSizesUnchanged)
   placeMacro();
 
   EXPECT_EQ(placerSizes(cells), alone);
+}
+
+class RectilinearMacroTest : public PlacerBaseTest
+{
+ protected:
+  void SetUp() override
+  {
+    PlacerBaseTest::SetUp();
+    overlap_layer_ = odb::dbTechLayer::create(
+        db_->getTech(), "OVERLAP", odb::dbTechLayerType::OVERLAP);
+  }
+
+  // L-shaped BLOCK master: `width_sites` x `height_rows` bbox with horizontal
+  // bottom leg (`width_sites` x `leg_h_rows`) and vertical left leg
+  // (`leg_w_sites` x `height_rows` or `height_rows - leg_h_rows`).
+  odb::dbMaster* makeLBlock(const char* name,
+                            const int width_sites,
+                            const int height_rows,
+                            const int leg_w_sites,
+                            const int leg_h_rows,
+                            const bool overlapping_legs = true)
+  {
+    odb::dbMaster* master = odb::dbMaster::create(lib_, name);
+    master->setType(odb::dbMasterType::BLOCK);
+    master->setWidth(width_sites * kSiteWidth);
+    master->setHeight(height_rows * kRowHeight);
+    master->setSymmetryX();
+    master->setSymmetryY();
+    master->setSymmetryR90();
+    odb::dbBox::create(master,
+                       overlap_layer_,
+                       0,
+                       0,
+                       width_sites * kSiteWidth,
+                       leg_h_rows * kRowHeight);
+    odb::dbBox::create(master,
+                       overlap_layer_,
+                       0,
+                       overlapping_legs ? 0 : leg_h_rows * kRowHeight,
+                       leg_w_sites * kSiteWidth,
+                       height_rows * kRowHeight);
+    master->setFrozen();
+    return master;
+  }
+
+  odb::dbTechLayer* overlap_layer_ = nullptr;
+};
+
+// Mirrors 6_gpl_fenced_region.png: a top-level (group == nullptr) fixed
+// rectilinear macro overlapping a fenced region must create dummy instances
+// for its OVERLAP legs in that region instead of disappearing completely.
+TEST_F(RectilinearMacroTest, FencedRegionRespectsTopLevelRectilinearMacro)
+{
+  const odb::Rect core = block_->getCoreArea();
+  odb::dbMaster* l_master = makeLBlock("L_BLOCK", 50, 8, 10, 2);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  l_inst->setLocation(core.xMin(), core.yMin());
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbRegion* region = odb::dbRegion::create(block_, "reg1");
+  odb::dbBox::create(
+      region, core.xMin(), core.yMin(), core.xMax(), core.yMax());
+  odb::dbGroup* group = odb::dbGroup::create(region, "grp1");
+  for (odb::dbInst* inst : block_->getInsts()) {
+    if (!inst->isFixed()) {
+      group->addInst(inst);
+    }
+  }
+
+  const PlaceOptions options;
+  const PlacerBaseVars vars(options);
+  auto pbc = std::make_shared<PlacerBaseCommon>(db_.get(), vars, &logger_);
+  PlacerBase pb(db_.get(), pbc, &logger_, /*check_density=*/false, group);
+
+  const int64_t expected_l_area
+      = static_cast<int64_t>(50 * 2 + 10 * 6) * kSiteWidth * kRowHeight;
+  EXPECT_EQ(pb.dummyInsts().size(), 2u);
+  EXPECT_EQ(pb.nonPlaceInstsArea(), expected_l_area);
+
+  const odb::Rect notch(core.xMin() + 10 * kSiteWidth,
+                        core.yMin() + 2 * kRowHeight,
+                        core.xMin() + 50 * kSiteWidth,
+                        core.yMin() + 8 * kRowHeight);
+  for (const Instance* dummy : pb.dummyInsts()) {
+    const odb::Rect dummy_box(
+        dummy->lx(), dummy->ly(), dummy->ux(), dummy->uy());
+    EXPECT_FALSE(dummy_box.overlaps(notch))
+        << "dummy instance must not block sites inside the L-block notch";
+  }
+}
+
+// Mirrors 7_gpl_outside_core_boundary.png: an OVERLAP leg ending strictly
+// outside the left/bottom core edge within one site/row must not wrap negative
+// division in getMinMaxIdx into a bogus dummy blocking column 0 / row 0.
+TEST_F(RectilinearMacroTest,
+       OverlapRectOutsideLeftCoreEdgeDoesNotBlockColumnZero)
+{
+  const odb::Rect core = block_->getCoreArea();
+  // Vertical leg is 10 sites wide; place the L-block so the vertical leg ends
+  // half a site strictly left of core.xMin() while the 50-site horizontal leg
+  // enters the core by 40 sites minus half a site (snapping to 40 sites).
+  block_->setDieArea(odb::Rect(-20 * kSiteWidth,
+                               0,
+                               (kRowSites + 2) * kSiteWidth,
+                               (kRows + 2) * kRowHeight));
+  odb::dbMaster* l_master
+      = makeLBlock("L_BLOCK", 50, 8, 10, 2, /*overlapping_legs=*/false);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  const int x_shift = core.xMin() - 10 * kSiteWidth - kSiteWidth / 2;
+  l_inst->setLocation(x_shift, core.yMin());
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  const PlaceOptions options;
+  const PlacerBaseVars vars(options);
+  auto pbc = std::make_shared<PlacerBaseCommon>(db_.get(), vars, &logger_);
+  PlacerBase pb(db_.get(), pbc, &logger_, /*check_density=*/false);
+
+  // Only the horizontal leg inside the core (40 sites x 2 rows) is blocked.
+  const int64_t expected_area
+      = static_cast<int64_t>(40 * 2) * kSiteWidth * kRowHeight;
+  EXPECT_EQ(pb.dummyInsts().size(), 1u);
+  EXPECT_EQ(pb.nonPlaceInstsArea(), expected_area);
+
+  const odb::Rect col0_above_horiz(core.xMin(),
+                                   core.yMin() + 2 * kRowHeight,
+                                   core.xMin() + kSiteWidth,
+                                   core.yMin() + 8 * kRowHeight);
+  for (const Instance* dummy : pb.dummyInsts()) {
+    const odb::Rect dummy_box(
+        dummy->lx(), dummy->ly(), dummy->ux(), dummy->uy());
+    EXPECT_FALSE(dummy_box.overlaps(col0_above_horiz))
+        << "outer vertical leg must not create a bogus dummy on core column 0";
+  }
+}
+
+// Mirrors 8_gpl_fixed_overlap_double_count.png: when a non-rectilinear fixed
+// instance precedes an overlapping rectilinear macro, FixedInst sites must not
+// be overwritten with Blocked (which double-counted the overlap and triggered
+// GPL-0301 utilization > 100%).
+TEST_F(RectilinearMacroTest,
+       OverlappingFixedInstanceAndRectilinearMacroAreNotDoubleCounted)
+{
+  const odb::Rect core = block_->getCoreArea();
+
+  // Rectangular fixed block (50 x 3) created before L_BLOCK (50 x 8 with
+  // legs 50 x 2 and 10 x 8). Union = 50*3 + 10*5 = 200 site-rows; naive sum
+  // would be 150 + 160 = 310 site-rows.
+  odb::dbMaster* rect_master = odb::dbMaster::create(lib_, "RECT_BASE");
+  rect_master->setType(odb::dbMasterType::BLOCK);
+  rect_master->setWidth(50 * kSiteWidth);
+  rect_master->setHeight(3 * kRowHeight);
+  rect_master->setFrozen();
+  odb::dbInst* rect_inst = odb::dbInst::create(block_, rect_master, "rect0");
+  rect_inst->setLocation(core.xMin(), core.yMin());
+  rect_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbMaster* l_master = makeLBlock("L_BLOCK", 50, 8, 10, 2);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  l_inst->setLocation(core.xMin(), core.yMin());
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  // Fill 750 site-rows of movable cells (total core = 1000 site-rows):
+  //   true utilization  = 750 / (1000 - 200) = 93.75% (OK)
+  //   double-counted    = 750 / (1000 - 310) = 108.7% (GPL-0301 error)
+  odb::dbMaster* std_master
+      = makeMaster("filler_cell", odb::dbMasterType::CORE);
+  for (int i = 0; i < 374; ++i) {
+    odb::dbInst* cell = odb::dbInst::create(
+        block_, std_master, ("u_fill_" + std::to_string(i)).c_str());
+    cell->setLocation(core.xMin() + 60 * kSiteWidth, core.yMin());
+    cell->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+  }
+
+  const PlaceOptions options;
+  const PlacerBaseVars vars(options);
+  auto pbc = std::make_shared<PlacerBaseCommon>(db_.get(), vars, &logger_);
+  std::unique_ptr<PlacerBase> pb;
+  ASSERT_NO_THROW(pb = std::make_unique<PlacerBase>(
+                      db_.get(), pbc, &logger_, /*check_density=*/true));
+
+  const int64_t expected_union
+      = static_cast<int64_t>(50 * 3 + 10 * 5) * kSiteWidth * kRowHeight;
+  EXPECT_EQ(pb->nonPlaceInstsArea(), expected_union);
+  EXPECT_EQ(pb->dummyInsts().size(), 1u);
+  const Instance* dummy = pb->dummyInsts().front();
+  EXPECT_EQ(dummy->ly(), core.yMin() + 3 * kRowHeight);
+  EXPECT_EQ(dummy->uy(), core.yMin() + 8 * kRowHeight);
 }
 
 }  // namespace

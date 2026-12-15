@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "PlacementDRC.h"
 #include "dpl/Opendp.h"
@@ -1633,6 +1635,387 @@ TEST_F(SmallDisplacementHopelessTest,
                                        /*incremental=*/false,
                                        /*use_diamond_legalizer=*/false));
   EXPECT_NO_THROW(dp.checkPlacement(false));
+}
+
+class RectilinearMacroDplTest : public tst::Nangate45Fixture
+{
+ protected:
+  void SetUp() override
+  {
+    site_ = lib_->findSite("FreePDK45_38x28_10R_NP_162NW_34O");
+    ASSERT_NE(site_, nullptr);
+    site_width_ = site_->getWidth();
+    row_height_ = site_->getHeight();
+    overlap_layer_ = db_->getTech()->findLayer("OVERLAP");
+    if (overlap_layer_ == nullptr) {
+      overlap_layer_ = odb::dbTechLayer::create(
+          db_->getTech(), "OVERLAP", odb::dbTechLayerType::OVERLAP);
+    }
+    ASSERT_NE(overlap_layer_, nullptr);
+  }
+
+  void createRows(const int num_sites, const int num_rows)
+  {
+    core_x_ = 10 * site_width_;
+    core_y_ = 4 * row_height_;
+    block_->setDieArea(odb::Rect(0,
+                                 0,
+                                 core_x_ + (num_sites + 10) * site_width_,
+                                 core_y_ + (num_rows + 4) * row_height_));
+    for (int row = 0; row < num_rows; ++row) {
+      odb::dbRow::create(
+          block_,
+          ("ROW_" + std::to_string(row)).c_str(),
+          site_,
+          core_x_,
+          core_y_ + row * row_height_,
+          row % 2 == 0 ? odb::dbOrientType::R0 : odb::dbOrientType::MX,
+          odb::dbRowDir::HORIZONTAL,
+          num_sites,
+          site_width_);
+    }
+    block_->setCoreArea(block_->computeCoreArea());
+  }
+
+  // L-shaped master with two overlapping OVERLAP rects meeting at the corner.
+  odb::dbMaster* makeLBlockMaster(const char* name,
+                                  const int width_sites,
+                                  const int height_rows,
+                                  const int leg_w_sites,
+                                  const int leg_h_rows,
+                                  const odb::dbMasterType::Value type
+                                  = odb::dbMasterType::BLOCK,
+                                  const bool add_via_obs = false)
+  {
+    odb::dbMaster* master = odb::dbMaster::create(lib_, name);
+    master->setType(odb::dbMasterType(type));
+    master->setWidth(width_sites * site_width_);
+    master->setHeight(height_rows * row_height_);
+    if (type == odb::dbMasterType::CORE) {
+      master->setSite(site_);
+    }
+    master->setSymmetryX();
+    master->setSymmetryY();
+    odb::dbBox::create(master,
+                       overlap_layer_,
+                       0,
+                       0,
+                       width_sites * site_width_,
+                       leg_h_rows * row_height_);
+    odb::dbBox::create(master,
+                       overlap_layer_,
+                       0,
+                       0,
+                       leg_w_sites * site_width_,
+                       height_rows * row_height_);
+    if (add_via_obs) {
+      odb::dbTechVia* via = *db_->getTech()->getVias().begin();
+      EXPECT_NE(via, nullptr);
+      odb::dbBox::create(master, via, site_width_, row_height_);
+    }
+    master->setFrozen();
+    return master;
+  }
+
+  odb::dbSite* site_ = nullptr;
+  odb::dbTechLayer* overlap_layer_ = nullptr;
+  int site_width_ = 0;
+  int row_height_ = 0;
+  int core_x_ = 0;
+  int core_y_ = 0;
+};
+
+// Mirrors 5_improve_placement_notch.png: improve_placement must build fixed
+// blockages from OVERLAP rects so cells legalized into the notch remain there
+// instead of being evicted into insufficient area and failing with DPL-0406.
+TEST_F(RectilinearMacroDplTest, ImprovePlacementPreservesNotchCells)
+{
+  // Core = 60 x 12 = 720 site-rows.
+  // L_BLOCK = 48 x 10 bbox (480 site-rows), legs 48x2 + 10x8 = 176 site-rows,
+  // notch = 38 x 8 = 304 site-rows.
+  // Free outside bbox = 720 - 480 = 240 site-rows; free outside L = 544.
+  // Place 320 site-rows of movable cells (INV_X1 is 2 sites wide -> 160 cells):
+  // impossible outside the bbox (320 > 240), easy with the notch (320 < 544).
+  createRows(60, 12);
+  odb::dbMaster* l_master = makeLBlockMaster("L_BLOCK_IMP", 48, 10, 10, 2);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  l_inst->setLocation(core_x_, core_y_);
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbMaster* inv = lib_->findMaster("INV_X1");
+  ASSERT_NE(inv, nullptr);
+  std::vector<odb::dbInst*> cells;
+  cells.reserve(160);
+  for (int i = 0; i < 160; ++i) {
+    const int row = 2 + (i / 18) % 8;
+    const int col = 10 + (i % 18) * 2;
+    odb::dbInst* cell = makeInst(
+        block_,
+        inv,
+        ("u" + std::to_string(i)).c_str(),
+        {.location = {core_x_ + col * site_width_, core_y_ + row * row_height_},
+         .status = odb::dbPlacementStatus::PLACED});
+    cells.push_back(cell);
+  }
+  // Connect pairs so improvePlacement has non-zero HPWL and runs full passes.
+  for (size_t i = 0; i + 1 < cells.size(); i += 2) {
+    odb::dbNet* net
+        = odb::dbNet::create(block_, ("n" + std::to_string(i)).c_str());
+    cells[i]->findITerm("ZN")->connect(net);
+    cells[i + 1]->findITerm("A")->connect(net);
+  }
+
+  Opendp dp(db_.get(), &logger_);
+  ASSERT_NO_THROW(dp.detailedPlacement(0, 0));
+  ASSERT_NO_THROW(dp.improvePlacement(/*seed=*/1, 0, 0));
+  ASSERT_NO_THROW(dp.checkPlacement(false));
+
+  const odb::Rect leg_h(
+      core_x_, core_y_, core_x_ + 48 * site_width_, core_y_ + 2 * row_height_);
+  const odb::Rect leg_v(
+      core_x_, core_y_, core_x_ + 10 * site_width_, core_y_ + 10 * row_height_);
+  const odb::Rect notch(core_x_ + 10 * site_width_,
+                        core_y_ + 2 * row_height_,
+                        core_x_ + 48 * site_width_,
+                        core_y_ + 10 * row_height_);
+  int in_notch = 0;
+  for (odb::dbInst* cell : cells) {
+    const odb::Rect box = cell->getBBox()->getBox();
+    EXPECT_FALSE(box.overlaps(leg_h));
+    EXPECT_FALSE(box.overlaps(leg_v));
+    if (box.overlaps(notch)) {
+      ++in_notch;
+    }
+  }
+  EXPECT_GT(in_notch, 0);
+}
+
+// Mirrors 9_dpl_visit_cell_pixels.png (left): a master carrying a via
+// obstruction (obs->getTechLayer() == nullptr) must not crash visitCellPixels
+// or visitCellBoundaryPixels during detailed_placement or check_placement.
+TEST_F(RectilinearMacroDplTest, ViaObstructionOnMasterDoesNotCrash)
+{
+  createRows(40, 8);
+  odb::dbMaster* l_master = makeLBlockMaster("L_BLOCK_VIA",
+                                             20,
+                                             6,
+                                             6,
+                                             2,
+                                             odb::dbMasterType::BLOCK,
+                                             /*add_via_obs=*/true);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  l_inst->setLocation(core_x_, core_y_);
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbInst* cell = makeInst(
+      block_,
+      lib_->findMaster("INV_X1"),
+      "u0",
+      {.location = {core_x_ + 8 * site_width_, core_y_ + 3 * row_height_},
+       .status = odb::dbPlacementStatus::PLACED});
+  ASSERT_NE(cell, nullptr);
+
+  Opendp dp(db_.get(), &logger_);
+  ASSERT_NO_THROW(dp.detailedPlacement(0, 0));
+  EXPECT_NO_THROW(dp.checkPlacement(false));
+}
+
+// Mirrors 9_dpl_visit_cell_pixels.png (center & right): a CLASS CORE cell with
+// LAYER OVERLAP and left/right padding must enforce its padding along each
+// OVERLAP edge (including inside the notch) in both legalization and checking.
+TEST_F(RectilinearMacroDplTest, CoreCellWithOverlapEnforcesPaddingInNotch)
+{
+  createRows(30, 4);
+  // 8 sites x 2 rows CORE cell: bottom leg 8x1, top leg 4x1 (4-site notch).
+  odb::dbMaster* core_l = makeLBlockMaster(
+      "CORE_WITH_OVERLAP", 8, 2, 4, 1, odb::dbMasterType::CORE);
+  const int l_x = core_x_ + 6 * site_width_;
+  const int l_y = core_y_ + row_height_;
+  odb::dbInst* fixed_l = odb::dbInst::create(block_, core_l, "fixed_core_l");
+  fixed_l->setLocation(l_x, l_y);
+  fixed_l->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  // Place u_bot abutting the bottom leg (0-site gap) and u_top abutting the
+  // top leg inside the notch (0-site gap).
+  odb::dbMaster* inv = lib_->findMaster("INV_X1");
+  odb::dbInst* u_bot = makeInst(block_,
+                                inv,
+                                "u_bot",
+                                {.location = {l_x + 8 * site_width_, l_y},
+                                 .status = odb::dbPlacementStatus::PLACED});
+  odb::dbInst* u_top
+      = makeInst(block_,
+                 inv,
+                 "u_top",
+                 {.location = {l_x + 4 * site_width_, l_y + row_height_},
+                  .status = odb::dbPlacementStatus::PLACED});
+
+  Opendp dp(db_.get(), &logger_);
+  dp.setPadding(core_l, /*left=*/2, /*right=*/2);
+
+  // Initially both u_bot and u_top violate the 2-site right padding.
+  EXPECT_THROW(dp.checkPlacement(false), std::runtime_error);
+
+  ASSERT_NO_THROW(dp.detailedPlacement(0, 0));
+  ASSERT_NO_THROW(dp.checkPlacement(false));
+
+  // Verify u_bot and u_top cleared the 2-site right padding of their legs.
+  const odb::Rect pad_bot(
+      l_x + 8 * site_width_, l_y, l_x + 10 * site_width_, l_y + row_height_);
+  const odb::Rect pad_top(l_x + 4 * site_width_,
+                          l_y + row_height_,
+                          l_x + 6 * site_width_,
+                          l_y + 2 * row_height_);
+  EXPECT_FALSE(u_bot->getBBox()->getBox().overlaps(pad_bot));
+  EXPECT_FALSE(u_top->getBBox()->getBox().overlaps(pad_top));
+
+  // A cell placed in the notch 2 sites right of the top leg (at l_x + 6 sites,
+  // right inside the bbox) must pass checkPlacement without false bbox padding.
+  u_top->setLocation(l_x + 6 * site_width_, l_y + row_height_);
+  u_top->setOrient(odb::dbOrientType::R0);
+  u_bot->setLocation(l_x + 10 * site_width_, l_y);
+  u_bot->setOrient(odb::dbOrientType::MX);
+  EXPECT_NO_THROW(dp.checkPlacement(false));
+
+  // Moving u_top back to 1-site gap inside the notch must fail checkPlacement.
+  u_top->setLocation(l_x + 5 * site_width_, l_y + row_height_);
+  EXPECT_THROW(dp.checkPlacement(false), std::runtime_error);
+}
+
+// Mirrors 10_dpl_utilization_fixed_area.png: DPL's fixed_area utilization
+// check must deduplicate inter-macro BLOCK/BLOCK overlaps, ignore non-core
+// COVER_BUMP instances, and include PLACED-but-unfixed macros (DPL-0404).
+TEST_F(RectilinearMacroDplTest,
+       UtilizationDeduplicatesOverlappingBlocksAndIgnoresBumps)
+{
+  // Core = 60 x 12 = 720 site-rows.
+  // Two overlapping L_BLOCKs (48x10 with legs 48x2 and 10x8 = 176 site-rows
+  // each), shifted by 1 row vertically:
+  //   sum of individual L areas = 352 site-rows
+  //   true union area           = 48*3 + 10*8 = 224 site-rows
+  // Plus 400 site-rows of movable cells (200 INV_X1):
+  //   per-instance sum -> (400 + 352) / 720 = 104.4% (false DPL-0038!)
+  //   block-wide union -> (400 + 224) / 720 =  86.7% (OK)
+  createRows(60, 12);
+  odb::dbMaster* l_master = makeLBlockMaster("L_BLOCK_UTIL", 48, 10, 10, 2);
+  odb::dbInst* b0 = odb::dbInst::create(block_, l_master, "block0");
+  b0->setLocation(core_x_, core_y_);
+  b0->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbInst* b1 = odb::dbInst::create(block_, l_master, "block1");
+  b1->setLocation(core_x_, core_y_ + row_height_);
+  b1->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  // Also add a large fixed COVER_BUMP over the core (30 x 10 = 300 site-rows):
+  // must be ignored since COVER_BUMP does not occupy placement sites.
+  odb::dbMaster* bump_master = odb::dbMaster::create(lib_, "BUMP_CELL");
+  bump_master->setType(odb::dbMasterType::COVER_BUMP);
+  bump_master->setWidth(30 * site_width_);
+  bump_master->setHeight(10 * row_height_);
+  bump_master->setFrozen();
+  odb::dbInst* bump = odb::dbInst::create(block_, bump_master, "bump0");
+  bump->setLocation(core_x_ + 20 * site_width_, core_y_ + row_height_);
+  bump->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  odb::dbMaster* inv = lib_->findMaster("INV_X1");
+  for (int i = 0; i < 200; ++i) {
+    makeInst(
+        block_,
+        inv,
+        ("u" + std::to_string(i)).c_str(),
+        {.location = {core_x_ + 20 * site_width_, core_y_ + 4 * row_height_},
+         .status = odb::dbPlacementStatus::PLACED});
+  }
+
+  Opendp dp(db_.get(), &logger_);
+  ASSERT_NO_THROW(dp.detailedPlacement(0, 0));
+  EXPECT_NO_THROW(dp.checkPlacement(false));
+}
+
+TEST_F(RectilinearMacroDplTest, UtilizationCountsPlacedUnfixedMacro)
+{
+  // Mirrors 10_dpl_utilization_fixed_area.png (6c): a PLACED (not FIXED) macro
+  // is forced fixed by createNetwork (DPL-0404), so its OVERLAP area must be
+  // counted in fixed_area rather than reported as 0.
+  // Core = 20 x 4 = 80 site-rows.
+  // PLACED L_BLOCK: legs 16x2 + 6x2 = 44 site-rows.
+  // Movable cells: 25 INV_X1 = 50 site-rows -> 50 / 80 = 62.5% without macro,
+  // (50 + 44) / 80 = 117.5% with macro -> must fail DPL-0038.
+  createRows(20, 4);
+  odb::dbMaster* l_master = makeLBlockMaster("L_BLOCK_PLACED", 16, 4, 6, 2);
+  odb::dbInst* b0 = odb::dbInst::create(block_, l_master, "block0");
+  b0->setLocation(core_x_, core_y_);
+  b0->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+
+  odb::dbMaster* inv = lib_->findMaster("INV_X1");
+  for (int i = 0; i < 25; ++i) {
+    makeInst(block_,
+             inv,
+             ("u" + std::to_string(i)).c_str(),
+             {.location = {core_x_ + 10 * site_width_, core_y_},
+              .status = odb::dbPlacementStatus::PLACED});
+  }
+
+  Opendp dp(db_.get(), &logger_);
+  EXPECT_THROW(dp.detailedPlacement(0, 0), std::runtime_error);
+}
+
+// Mirrors 11_dpl_point_off_macro.png: Opendp::legalCellPos (pointOffMacro)
+// must move buffers overlapping a rectilinear macro's inner edges into the
+// adjacent notch instead of clamping them back onto the macro at the core edge
+// or flinging them outside the full bounding box.
+TEST_F(RectilinearMacroDplTest, LegalCellPosEvictsBuffersIntoRectilinearNotch)
+{
+  createRows(158, 21);
+  // L_BLOCK flush against (core_x_, core_y_): 132x18 bbox, legs 132x4 & 30x18.
+  odb::dbMaster* l_master = makeLBlockMaster("L_BLOCK_EVICT", 132, 18, 30, 4);
+  odb::dbInst* l_inst = odb::dbInst::create(block_, l_master, "block0");
+  l_inst->setLocation(core_x_, core_y_);
+  l_inst->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+  const odb::Rect leg_h(
+      core_x_, core_y_, core_x_ + 132 * site_width_, core_y_ + 4 * row_height_);
+  const odb::Rect leg_v(
+      core_x_, core_y_, core_x_ + 30 * site_width_, core_y_ + 18 * row_height_);
+  const odb::Rect notch(core_x_ + 30 * site_width_,
+                        core_y_ + 4 * row_height_,
+                        core_x_ + 132 * site_width_,
+                        core_y_ + 18 * row_height_);
+
+  odb::dbMaster* buf_master = lib_->findMaster("BUF_X2");
+  ASSERT_NE(buf_master, nullptr);
+  // buf1 & buf2: 2 sites inside vertical leg's inner edge (mid & near top).
+  // buf3: 1 row inside horizontal leg's inner edge.
+  // buf4: concave inner corner overlapping both legs.
+  auto make_buf = [&](const char* name, const int site_off, const int row_off) {
+    return makeInst(block_,
+                    buf_master,
+                    name,
+                    {.location = {core_x_ + site_off * site_width_,
+                                  core_y_ + row_off * row_height_},
+                     .status = odb::dbPlacementStatus::PLACED});
+  };
+  odb::dbInst* buf1 = make_buf("buf1", 28, 12);
+  odb::dbInst* buf2 = make_buf("buf2", 28, 15);
+  odb::dbInst* buf3 = make_buf("buf3", 94, 3);
+  odb::dbInst* buf4 = make_buf("buf4", 28, 3);
+
+  Opendp dp(db_.get(), &logger_);
+  for (odb::dbInst* buf : {buf1, buf2, buf3, buf4}) {
+    dp.legalCellPos(buf);
+    const odb::Rect box = buf->getBBox()->getBox();
+    EXPECT_FALSE(box.overlaps(leg_h)) << buf->getName() << " overlaps leg_h";
+    EXPECT_FALSE(box.overlaps(leg_v)) << buf->getName() << " overlaps leg_v";
+    EXPECT_TRUE(notch.contains(box))
+        << buf->getName() << " should step into the notch, not outside bbox";
+  }
+  EXPECT_EQ(buf1->getLocation().x(), core_x_ + 30 * site_width_);
+  EXPECT_EQ(buf1->getLocation().y(), core_y_ + 12 * row_height_);
+  EXPECT_EQ(buf2->getLocation().x(), core_x_ + 30 * site_width_);
+  EXPECT_EQ(buf2->getLocation().y(), core_y_ + 15 * row_height_);
+  EXPECT_EQ(buf3->getLocation().y(), core_y_ + 4 * row_height_);
+  EXPECT_EQ(buf4->getLocation().x(), core_x_ + 30 * site_width_);
+  EXPECT_EQ(buf4->getLocation().y(), core_y_ + 4 * row_height_);
 }
 
 }  // namespace dpl

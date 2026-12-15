@@ -807,6 +807,38 @@ Pixel* Grid::gridPixel(GridX grid_x, GridY grid_y) const
   return nullptr;
 }
 
+namespace {
+
+odb::dbTransform nodeTransform(const Node& cell, const odb::Rect& core)
+{
+  odb::dbInst* inst = cell.getDbInst();
+  if (cell.isFixed()) {
+    return inst->getTransform();
+  }
+  odb::Rect bbox;
+  inst->getMaster()->getPlacementBoundary(bbox);
+  const odb::dbOrientType orient = cell.getOrient();
+  odb::dbTransform orient_xfm(orient);
+  orient_xfm.apply(bbox);
+  const int origin_x = core.xMin() + cell.getLeft().v - bbox.xMin();
+  const int origin_y = core.yMin() + cell.getBottom().v - bbox.yMin();
+  return odb::dbTransform(orient, odb::Point(origin_x, origin_y));
+}
+
+bool hasOverlapObstructions(const odb::dbMaster* master)
+{
+  for (dbBox* obs : master->getObstructions()) {
+    odb::dbTechLayer* layer = obs->getTechLayer();
+    if (layer != nullptr
+        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 void Grid::visitCellPixels(
     const Node& cell,
     bool padded,
@@ -814,18 +846,19 @@ void Grid::visitCellPixels(
 {
   odb::dbInst* inst = cell.getDbInst();
   auto obstructions = inst->getMaster()->getObstructions();
-  bool have_obstructions = false;
   const odb::Rect core = getCore();
+  const odb::dbTransform xfm = nodeTransform(cell, core);
+  std::vector<GridRect> overlap_rects;
 
   for (dbBox* obs : obstructions) {
-    if (obs->getTechLayer()->getType()
-        == odb::dbTechLayerType::Value::OVERLAP) {
-      have_obstructions = true;
-
+    odb::dbTechLayer* layer = obs->getTechLayer();
+    if (layer != nullptr
+        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
       odb::Rect rect = obs->getBox();
-      inst->getTransform().apply(rect);
+      xfm.apply(rect);
       rect.moveDelta(-core.xMin(), -core.yMin());
-      GridRect grid_rect = gridCovering(rect);
+      const GridRect grid_rect = gridCovering(rect);
+      overlap_rects.push_back(grid_rect);
 
       for (GridX x = grid_rect.xlo; x < grid_rect.xhi; x++) {
         for (GridY y = grid_rect.ylo; y < grid_rect.yhi; y++) {
@@ -837,22 +870,53 @@ void Grid::visitCellPixels(
       }
     }
   }
-  if (!have_obstructions) {
-    const auto grid_box = gridCovering(&cell);
-    auto pad_left = padded ? padding_->padLeft(&cell) : GridX{0};
-    auto pad_right = padded ? padding_->padRight(&cell) : GridX{0};
-
-    auto x_start = grid_box.xlo - pad_left;
-    auto x_end = grid_box.xhi + pad_right;
-    for (GridX x{x_start}; x < x_end; x++) {
-      for (GridY y{grid_box.ylo}; y < grid_box.yhi; y++) {
-        Pixel* pixel = gridPixel(x, y);
-        if (pixel == nullptr) {
-          continue;
+  if (!overlap_rects.empty()) {
+    const GridX pad_left = padded ? padding_->padLeft(&cell) : GridX{0};
+    const GridX pad_right = padded ? padding_->padRight(&cell) : GridX{0};
+    if (pad_left > 0 || pad_right > 0) {
+      auto inside_overlap = [&](const GridX x, const GridY y) {
+        return std::ranges::any_of(overlap_rects, [&](const GridRect& r) {
+          return x >= r.xlo && x < r.xhi && y >= r.ylo && y < r.yhi;
+        });
+      };
+      for (const GridRect& grid_rect : overlap_rects) {
+        for (GridY y = grid_rect.ylo; y < grid_rect.yhi; y++) {
+          for (GridX x = grid_rect.xlo - pad_left; x < grid_rect.xlo; x++) {
+            if (!inside_overlap(x, y)) {
+              Pixel* pixel = gridPixel(x, y);
+              if (pixel) {
+                visitor(pixel, true);
+              }
+            }
+          }
+          for (GridX x = grid_rect.xhi; x < grid_rect.xhi + pad_right; x++) {
+            if (!inside_overlap(x, y)) {
+              Pixel* pixel = gridPixel(x, y);
+              if (pixel) {
+                visitor(pixel, true);
+              }
+            }
+          }
         }
-        const bool within_cell = x >= grid_box.xlo && x < grid_box.xhi;
-        visitor(pixel, !within_cell);
       }
+    }
+    return;
+  }
+
+  const auto grid_box = gridCovering(&cell);
+  const GridX pad_left = padded ? padding_->padLeft(&cell) : GridX{0};
+  const GridX pad_right = padded ? padding_->padRight(&cell) : GridX{0};
+
+  const GridX x_start = grid_box.xlo - pad_left;
+  const GridX x_end = grid_box.xhi + pad_right;
+  for (GridX x{x_start}; x < x_end; x++) {
+    for (GridY y{grid_box.ylo}; y < grid_box.yhi; y++) {
+      Pixel* pixel = gridPixel(x, y);
+      if (pixel == nullptr) {
+        continue;
+      }
+      const bool within_cell = x >= grid_box.xlo && x < grid_box.xhi;
+      visitor(pixel, !within_cell);
     }
   }
 }
@@ -895,13 +959,15 @@ void Grid::visitCellBoundaryPixels(
   auto obstructions = master->getObstructions();
   bool have_obstructions = false;
   const odb::Rect core = getCore();
+  const odb::dbTransform xfm = nodeTransform(cell, core);
   for (dbBox* obs : obstructions) {
-    if (obs->getTechLayer()->getType()
-        == odb::dbTechLayerType::Value::OVERLAP) {
+    odb::dbTechLayer* layer = obs->getTechLayer();
+    if (layer != nullptr
+        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
       have_obstructions = true;
 
       odb::Rect rect = obs->getBox();
-      inst->getTransform().apply(rect);
+      xfm.apply(rect);
       rect.moveDelta(-core.xMin(), -core.yMin());
 
       GridRect grid_rect = gridCovering(rect);
@@ -1018,6 +1084,18 @@ void Grid::paintPixel(Node* cell, GridX grid_x, GridY grid_y)
 }
 void Grid::paintCellPadding(Node* cell)
 {
+  if (padding_->padLeft(cell) == 0 && padding_->padRight(cell) == 0) {
+    return;
+  }
+  if (odb::dbInst* inst = cell->getDbInst();
+      inst != nullptr && hasOverlapObstructions(inst->getMaster())) {
+    visitCellPixels(*cell, true, [&](Pixel* pixel, const bool padded) {
+      if (padded) {
+        setPaddingReservedBy(pixel, cell);
+      }
+    });
+    return;
+  }
   auto grid_x_begin = gridX(cell);
   auto grid_y_begin = gridSnapDownY(cell);
   auto grid_x_end = grid_x_begin + gridWidth(cell);

@@ -7,8 +7,8 @@
 [INFO ODB-0133]     Created 31790 nets and 67032 connections.
 [INFO DPL-0006] Core area: 8048318.98 um^2
 [INFO DPL-0007] Movable instances area: 35719.26 um^2
-[INFO DPL-0008] Fixed instances area within core: 7065060.67 um^2
-[INFO DPL-0009] Utilization: 88.2%
+[INFO DPL-0008] Fixed instances area within core: 7005144.49 um^2
+[INFO DPL-0009] Utilization: 87.5%
 [INFO DPL-0005] Diamond search max displacement: +/- 500 sites horizontally, +/- 100 rows vertically.
 [INFO DPL-1102] Legalizing using negotiation legalizer.
 [INFO DPL-1103] Negotiation base search window: +/-20 sites horizontally, +/-5 rows vertically 

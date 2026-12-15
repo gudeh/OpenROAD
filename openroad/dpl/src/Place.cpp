@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -28,6 +29,7 @@
 #include "infrastructure/network.h"
 #include "odb/db.h"
 #include "odb/dbTransform.h"
+#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "util/journal.h"
 #include "utl/Logger.h"
@@ -1188,6 +1190,115 @@ DbuPt Opendp::nearestBlockEdge(const Node* cell,
   return legalPt(cell, {legal_pt.x, DbuY{block_bbox.yMax()}});
 }
 
+DbuPt Opendp::nearestBlockEdge(const Node* cell,
+                               const DbuPt& legal_pt,
+                               const Node* block) const
+{
+  const DbuX site_width = grid_->getSiteWidth();
+  const GridRect core_grid{.xlo = GridX{0},
+                           .ylo = GridY{0},
+                           .xhi = grid_->getRowSiteCount(),
+                           .yhi = grid_->getRowCount()};
+  auto to_snapped_rect
+      = [&](const odb::Rect& rect) -> std::optional<odb::Rect> {
+    const GridRect gr = grid_->gridCovering(rect).intersect(core_grid);
+    if (gr.xlo >= gr.xhi || gr.ylo >= gr.yhi) {
+      return std::nullopt;
+    }
+    const int y_hi = (gr.yhi == grid_->getRowCount())
+                         ? core_.dy()
+                         : grid_->gridYToDbu(gr.yhi).v;
+    return odb::Rect(gridToDbu(gr.xlo, site_width).v,
+                     grid_->gridYToDbu(gr.ylo).v,
+                     gridToDbu(gr.xhi, site_width).v,
+                     y_hi);
+  };
+
+  std::vector<odb::Rect> block_rects;
+  bool have_overlap_obs = false;
+  if (odb::dbInst* inst = block->getDbInst(); inst != nullptr) {
+    const odb::dbTransform xfm = inst->getTransform();
+    for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
+      odb::dbTechLayer* layer = obs->getTechLayer();
+      if (layer == nullptr
+          || layer->getType() != odb::dbTechLayerType::Value::OVERLAP) {
+        continue;
+      }
+      have_overlap_obs = true;
+      odb::Rect rect = obs->getBox();
+      xfm.apply(rect);
+      rect.moveDelta(-core_.xMin(), -core_.yMin());
+      if (auto snapped = to_snapped_rect(rect)) {
+        block_rects.push_back(*snapped);
+      }
+    }
+  }
+  if (!have_overlap_obs) {
+    if (auto snapped = to_snapped_rect(block->getBBox())) {
+      block_rects.push_back(*snapped);
+    }
+  }
+  if (block_rects.empty()) {
+    return legal_pt;
+  }
+
+  const int cell_w = cell->getWidth().v;
+  const int cell_h = cell->getHeight().v;
+  auto cell_box = [&](const DbuPt& pt) {
+    return odb::Rect(pt.x.v, pt.y.v, pt.x.v + cell_w, pt.y.v + cell_h);
+  };
+  auto in_core = [&](const DbuPt& pt) {
+    return pt.x.v >= 0 && pt.x.v + cell_w <= core_.dx() && pt.y.v >= 0
+           && pt.y.v + cell_h <= core_.dy();
+  };
+  auto overlaps_any = [&](const DbuPt& pt) {
+    const odb::Rect box = cell_box(pt);
+    return std::ranges::any_of(
+        block_rects, [&](const odb::Rect& r) { return box.overlaps(r); });
+  };
+
+  if (!overlaps_any(legal_pt)) {
+    return legal_pt;
+  }
+
+  // Collect candidate X and Y edges from every OVERLAP rect the cell touches
+  // (including corners for concave inner corners where a cell touches two
+  // legs). Reject candidates that leave the core or still overlap another leg.
+  std::vector<int> cand_x = {legal_pt.x.v};
+  std::vector<int> cand_y = {legal_pt.y.v};
+  const odb::Rect init_box = cell_box(legal_pt);
+  for (const odb::Rect& r : block_rects) {
+    if (!init_box.overlaps(r)) {
+      continue;
+    }
+    cand_x.push_back(r.xMin() - cell_w);
+    cand_x.push_back(r.xMax());
+    cand_y.push_back(r.yMin() - cell_h);
+    cand_y.push_back(r.yMax());
+  }
+
+  std::optional<DbuPt> best;
+  int best_dist = std::numeric_limits<int>::max();
+  for (const int cx : cand_x) {
+    for (const int cy : cand_y) {
+      const DbuPt pt{DbuX{cx}, DbuY{cy}};
+      if (!in_core(pt) || overlaps_any(pt)) {
+        continue;
+      }
+      const int dist
+          = std::abs(cx - legal_pt.x.v) + std::abs(cy - legal_pt.y.v);
+      if (dist < best_dist) {
+        best_dist = dist;
+        best = pt;
+      }
+    }
+  }
+  if (best) {
+    return legalPt(cell, *best);
+  }
+  return nearestBlockEdge(cell, legal_pt, block->getBBox());
+}
+
 // Find the nearest valid site left/right/above/below, if any.
 // The site doesn't need to be empty but mearly valid.  That should
 // be a reasonable place to start the search.  Returns true if any
@@ -1272,11 +1383,13 @@ DbuPt Opendp::pointOffMacro(const Node& cell)
                        init.y.v + cell.getHeight().v);
 
   const GridRect grid_box = grid_->gridCovering(bbox);
+  const GridX xhi_last = std::max(grid_box.xlo, grid_box.xhi - 1);
+  const GridY yhi_last = std::max(grid_box.ylo, grid_box.yhi - 1);
 
   Pixel* pixel1 = grid_->gridPixel(grid_box.xlo, grid_box.ylo);
-  Pixel* pixel2 = grid_->gridPixel(grid_box.xhi, grid_box.ylo);
-  Pixel* pixel3 = grid_->gridPixel(grid_box.xlo, grid_box.yhi);
-  Pixel* pixel4 = grid_->gridPixel(grid_box.xhi, grid_box.yhi);
+  Pixel* pixel2 = grid_->gridPixel(xhi_last, grid_box.ylo);
+  Pixel* pixel3 = grid_->gridPixel(grid_box.xlo, yhi_last);
+  Pixel* pixel4 = grid_->gridPixel(xhi_last, yhi_last);
 
   Node* block = nullptr;
   if (pixel1 && pixel1->cell && pixel1->cell->isBlock()) {
@@ -1291,8 +1404,7 @@ DbuPt Opendp::pointOffMacro(const Node& cell)
 
   if (block && block->isBlock()) {
     // Get new legal position
-    const odb::Rect block_bbox = block->getBBox();
-    return nearestBlockEdge(&cell, init, block_bbox);
+    return nearestBlockEdge(&cell, init, block);
   }
   return init;
 }
@@ -1375,13 +1487,7 @@ DbuPt Opendp::legalPt(const Node* cell, const bool padded) const
     // edge strategy.  This doesn't consider site availability at the
     // end used so it is secondary.
     if (block && block->isBlock()) {
-      const odb::Rect block_bbox = block->getBBox();
-      if ((legal_pt.x + cell->getWidth()) >= block_bbox.xMin()
-          && legal_pt.x <= block_bbox.xMax()
-          && (legal_pt.y + cell->getHeight()) >= block_bbox.yMin()
-          && legal_pt.y <= block_bbox.yMax()) {
-        legal_pt = nearestBlockEdge(cell, legal_pt, block_bbox);
-      }
+      legal_pt = nearestBlockEdge(cell, legal_pt, block);
     }
   }
 
