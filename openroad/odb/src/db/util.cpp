@@ -221,14 +221,6 @@ void cutRows(dbBlock* block,
     }
   }
 
-  odb::dbTechLayer* overlap = nullptr;
-  for (odb::dbTechLayer* layer : block->getTech()->getLayers()) {
-    if (layer->getType() == odb::dbTechLayerType::OVERLAP) {
-      overlap = layer;
-      break;
-    }
-  }
-
   vector<Rect> effective_blockages;
   effective_blockages.reserve(blockages.size());
   auto insert_blockage = [&effective_blockages](const Rect& blockage,
@@ -260,24 +252,8 @@ void cutRows(dbBlock* block,
         use_halo_y_max = transformed_halo.yMax();
       }
 
-      bool has_overlap = false;
-      if (overlap != nullptr) {
-        const auto xform = inst->getTransform();
-        for (auto* box : inst->getMaster()->getObstructions()) {
-          if (box->getTechLayer() == overlap) {
-            has_overlap = true;
-            Rect box_rect = box->getBox();
-            xform.apply(box_rect);
-            insert_blockage(box_rect,
-                            use_halo_x_min,
-                            use_halo_x_max,
-                            use_halo_y_min,
-                            use_halo_y_max);
-          }
-        }
-      }
-      if (!has_overlap) {
-        insert_blockage(inst->getBBox()->getBox(),
+      for (const Rect& rect : inst->getPlacementRects()) {
+        insert_blockage(rect,
                         use_halo_x_min,
                         use_halo_x_max,
                         use_halo_y_min,

@@ -29,7 +29,6 @@
 #include "infrastructure/network.h"
 #include "odb/db.h"
 #include "odb/dbTransform.h"
-#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "util/journal.h"
 #include "utl/Logger.h"
@@ -1194,6 +1193,11 @@ DbuPt Opendp::nearestBlockEdge(const Node* cell,
                                const DbuPt& legal_pt,
                                const Node* block) const
 {
+  odb::dbInst* inst = block->getDbInst();
+  if (inst == nullptr || !inst->isRectilinear()) {
+    return nearestBlockEdge(cell, legal_pt, block->getBBox());
+  }
+
   const DbuX site_width = grid_->getSiteWidth();
   const GridRect core_grid{.xlo = GridX{0},
                            .ylo = GridY{0},
@@ -1215,26 +1219,9 @@ DbuPt Opendp::nearestBlockEdge(const Node* cell,
   };
 
   std::vector<odb::Rect> block_rects;
-  bool have_overlap_obs = false;
-  if (odb::dbInst* inst = block->getDbInst(); inst != nullptr) {
-    const odb::dbTransform xfm = inst->getTransform();
-    for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
-      odb::dbTechLayer* layer = obs->getTechLayer();
-      if (layer == nullptr
-          || layer->getType() != odb::dbTechLayerType::Value::OVERLAP) {
-        continue;
-      }
-      have_overlap_obs = true;
-      odb::Rect rect = obs->getBox();
-      xfm.apply(rect);
-      rect.moveDelta(-core_.xMin(), -core_.yMin());
-      if (auto snapped = to_snapped_rect(rect)) {
-        block_rects.push_back(*snapped);
-      }
-    }
-  }
-  if (!have_overlap_obs) {
-    if (auto snapped = to_snapped_rect(block->getBBox())) {
+  for (odb::Rect rect : inst->getPlacementRects()) {
+    rect.moveDelta(-core_.xMin(), -core_.yMin());
+    if (auto snapped = to_snapped_rect(rect)) {
       block_rects.push_back(*snapped);
     }
   }

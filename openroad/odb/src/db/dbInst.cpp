@@ -493,6 +493,39 @@ dbBox* dbInst::getBBox() const
   return pub(block->box_tbl_->getPtr(inst->bbox_));
 }
 
+bool dbInst::isRectilinear() const
+{
+  return getMaster()->isRectilinear();
+}
+
+std::vector<Rect> dbInst::getPlacementRects() const
+{
+  dbMaster* master = getMaster();
+  if (!master->isRectilinear()) {
+    return {getBBox()->getBox()};
+  }
+  return getPlacementRects(getTransform());
+}
+
+std::vector<Rect> dbInst::getPlacementRects(const dbTransform& xfm) const
+{
+  dbMaster* master = getMaster();
+  if (!master->isRectilinear()) {
+    Rect bbox;
+    master->getPlacementBoundary(bbox);
+    xfm.apply(bbox);
+    return {bbox};
+  }
+  const std::vector<Rect>& master_rects = master->getOverlapRects();
+  std::vector<Rect> rects;
+  rects.reserve(master_rects.size());
+  for (Rect rect : master_rects) {
+    xfm.apply(rect);
+    rects.push_back(rect);
+  }
+  return rects;
+}
+
 dbOrientType dbInst::getOrient() const
 {
   const _dbInst* inst = impl(this);

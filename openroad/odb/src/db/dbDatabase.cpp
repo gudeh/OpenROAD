@@ -57,6 +57,7 @@
 #include "dbITerm.h"
 #include "dbJournal.h"
 #include "dbLib.h"
+#include "dbMaster.h"
 #include "dbNameCache.h"
 #include "dbNet.h"
 #include "dbPropertyItr.h"
@@ -360,6 +361,9 @@ dbIStream& operator>>(dbIStream& stream, _dbDatabase& obj)
     for (auto lib : db_public->getLibs()) {
       _dbLib* lib_impl = impl(lib);
       lib_impl->tech_ = old_db_tech;
+      for (dbMaster* master : lib->getMasters()) {
+        impl(master)->rebuildOverlapRects();
+      }
     }
   }
 

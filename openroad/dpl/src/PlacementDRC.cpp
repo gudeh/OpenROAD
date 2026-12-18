@@ -1287,6 +1287,10 @@ bool PlacementDRC::hasPaddingConflict(const Node* cell,
 
 bool PlacementDRC::checkPadding(const Node* cell) const
 {
+  odb::dbInst* inst = cell->getDbInst();
+  if (inst == nullptr || !inst->isRectilinear()) {
+    return checkPadding(cell, grid_->gridCovering(cell));
+  }
   // Use the same pixels as grid painting: a rectilinear block covers its
   // OVERLAP rects, not its bbox.
   bool ok = true;

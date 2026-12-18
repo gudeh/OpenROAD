@@ -2910,6 +2910,25 @@ class dbInst : public dbObject
   dbBox* getBBox() const;
 
   ///
+  /// Returns true if this instance's master defines a non-rectangular
+  /// placement outline via OVERLAP-layer obstructions.
+  ///
+  bool isRectilinear() const;
+
+  ///
+  /// Returns the placement footprint rectangles of this instance in block
+  /// coordinates. For a rectilinear instance, these are the transformed
+  /// OVERLAP-layer obstruction rectangles; otherwise the placement bbox.
+  ///
+  std::vector<Rect> getPlacementRects() const;
+
+  ///
+  /// Returns the placement footprint rectangles of this instance under an
+  /// explicit transform (e.g. a tentative position not yet stored in dbInst).
+  ///
+  std::vector<Rect> getPlacementRects(const dbTransform& xfm) const;
+
+  ///
   /// Get the placement status of this instance.
   ///
   dbPlacementStatus getPlacementStatus() const;
@@ -5686,6 +5705,19 @@ class dbMaster : public dbObject
   /// Get the polygon obstructions of this master
   ///
   dbSet<dbPolygon> getPolygonObstructions() const;
+
+  ///
+  /// Returns the cached OVERLAP-layer obstruction rectangles of this master in
+  /// master coordinates (including decomposed OVERLAP polygons). Empty if the
+  /// master defines no OVERLAP obstructions.
+  ///
+  const std::vector<Rect>& getOverlapRects() const;
+
+  ///
+  /// Returns true if this master defines OVERLAP-layer obstructions whose
+  /// footprint differs from its rectangular placement boundary.
+  ///
+  bool isRectilinear() const;
 
   ///
   /// Get the placement bounding box of this master.

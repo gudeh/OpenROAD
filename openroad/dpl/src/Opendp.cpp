@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -28,8 +29,6 @@
 #include "infrastructure/network.h"
 #include "odb/db.h"
 #include "odb/dbBlockCallBackObj.h"
-#include "odb/dbTransform.h"
-#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "odb/util.h"
 #include "util/journal.h"
@@ -45,6 +44,91 @@ using utl::DPL;
 
 using odb::dbInst;
 using odb::Rect;
+
+namespace {
+
+// Exact union area of axis-aligned non-empty rectangles.
+// Sweeps by yMin to sum disjoint rectangles directly and only invokes
+// boost::polygon on the subset of rectangles that actually overlap.
+int64_t computeRectsUnionArea(std::vector<odb::Rect>& rects)
+{
+  if (rects.empty()) {
+    return 0;
+  }
+  if (rects.size() == 1) {
+    return rects.front().area();
+  }
+
+  std::ranges::sort(rects, [](const odb::Rect& a, const odb::Rect& b) {
+    if (a.yMin() != b.yMin()) {
+      return a.yMin() < b.yMin();
+    }
+    return a.xMin() < b.xMin();
+  });
+
+  std::vector<bool> overlaps(rects.size(), false);
+  std::vector<size_t> active;
+  std::vector<size_t> next_active;
+
+  size_t i = 0;
+  while (i < rects.size()) {
+    const int y = rects[i].yMin();
+    size_t group_end = i + 1;
+    while (group_end < rects.size() && rects[group_end].yMin() == y) {
+      ++group_end;
+    }
+
+    next_active.clear();
+    size_t a = 0;
+    size_t g = i;
+    while (a < active.size() || g < group_end) {
+      while (a < active.size() && rects[active[a]].yMax() <= y) {
+        ++a;
+      }
+      if (a < active.size()
+          && (g == group_end || rects[active[a]].xMin() <= rects[g].xMin())) {
+        next_active.push_back(active[a++]);
+      } else if (g < group_end) {
+        next_active.push_back(g++);
+      }
+    }
+    active.swap(next_active);
+
+    int max_x = std::numeric_limits<int>::min();
+    size_t max_idx = 0;
+    for (const size_t idx : active) {
+      if (rects[idx].xMin() < max_x) {
+        overlaps[idx] = true;
+        overlaps[max_idx] = true;
+      }
+      if (rects[idx].xMax() > max_x) {
+        max_x = rects[idx].xMax();
+        max_idx = idx;
+      }
+    }
+
+    i = group_end;
+  }
+
+  int64_t total_area = 0;
+  std::vector<boost::polygon::rectangle_data<int>> overlapping_rects;
+  for (size_t idx = 0; idx < rects.size(); ++idx) {
+    if (!overlaps[idx]) {
+      total_area += rects[idx].area();
+    } else {
+      const odb::Rect& r = rects[idx];
+      overlapping_rects.emplace_back(r.xMin(), r.yMin(), r.xMax(), r.yMax());
+    }
+  }
+  if (!overlapping_rects.empty()) {
+    boost::polygon::polygon_90_set_data<int> outline;
+    outline.insert(overlapping_rects.begin(), overlapping_rects.end());
+    total_area += boost::polygon::area(outline);
+  }
+  return total_area;
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////
 
@@ -182,7 +266,7 @@ void Opendp::detailedPlacement(const int max_displacement_x,
     // keeps macros sitting in cut-row cutouts inside core_, while skipping
     // non-core-auto-placeable instances (COVER/PAD/RING) and including PLACED
     // macros forced fixed via DPL-0404.
-    std::vector<boost::polygon::rectangle_data<int>> fixed_rects;
+    std::vector<odb::Rect> fixed_rects;
     for (odb::dbInst* inst : block_->getInsts()) {
       if (!inst->getMaster()->isCoreAutoPlaceable()) {
         continue;
@@ -194,32 +278,17 @@ void Opendp::detailedPlacement(const int max_displacement_x,
       if (!bbox.overlaps(core_)) {
         continue;
       }
-      bool have_overlap_obs = false;
-      const odb::dbTransform xfm = inst->getTransform();
-      for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
-        odb::dbTechLayer* layer = obs->getTechLayer();
-        if (layer == nullptr
-            || layer->getType() != odb::dbTechLayerType::Value::OVERLAP) {
-          continue;
+      if (!inst->isRectilinear()) {
+        fixed_rects.push_back(bbox.intersect(core_));
+      } else {
+        for (const odb::Rect& rect : inst->getPlacementRects()) {
+          if (rect.overlaps(core_)) {
+            fixed_rects.push_back(rect.intersect(core_));
+          }
         }
-        have_overlap_obs = true;
-        odb::Rect rect = obs->getBox();
-        xfm.apply(rect);
-        if (rect.overlaps(core_)) {
-          const odb::Rect clipped = rect.intersect(core_);
-          fixed_rects.emplace_back(
-              clipped.xMin(), clipped.yMin(), clipped.xMax(), clipped.yMax());
-        }
-      }
-      if (!have_overlap_obs) {
-        const odb::Rect clipped = bbox.intersect(core_);
-        fixed_rects.emplace_back(
-            clipped.xMin(), clipped.yMin(), clipped.xMax(), clipped.yMax());
       }
     }
-    boost::polygon::polygon_90_set_data<int> fixed_outline;
-    fixed_outline.insert(fixed_rects.begin(), fixed_rects.end());
-    const int64_t fixed_area = boost::polygon::area(fixed_outline);
+    const int64_t fixed_area = computeRectsUnionArea(fixed_rects);
 
     const int64_t used_area = inst_area + fixed_area;
     const double utilization = core_area > 0

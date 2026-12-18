@@ -854,18 +854,6 @@ odb::dbTransform nodeTransform(const Node& cell, const odb::Rect& core)
   return odb::dbTransform(orient, odb::Point(origin_x, origin_y));
 }
 
-bool hasOverlapObstructions(const odb::dbMaster* master)
-{
-  for (dbBox* obs : master->getObstructions()) {
-    odb::dbTechLayer* layer = obs->getTechLayer();
-    if (layer != nullptr
-        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
-      return true;
-    }
-  }
-  return false;
-}
-
 }  // namespace
 
 void Grid::visitCellPixels(
@@ -874,17 +862,14 @@ void Grid::visitCellPixels(
     const std::function<void(Pixel* pixel, bool padded)>& visitor) const
 {
   odb::dbInst* inst = cell.getDbInst();
-  auto obstructions = inst->getMaster()->getObstructions();
-  const odb::Rect core = getCore();
-  const odb::dbTransform xfm = nodeTransform(cell, core);
-  std::vector<GridRect> overlap_rects;
+  if (inst != nullptr && inst->isRectilinear()) {
+    const odb::Rect core = getCore();
+    const std::vector<odb::Rect> placement_rects
+        = inst->getPlacementRects(nodeTransform(cell, core));
+    std::vector<GridRect> overlap_rects;
+    overlap_rects.reserve(placement_rects.size());
 
-  for (dbBox* obs : obstructions) {
-    odb::dbTechLayer* layer = obs->getTechLayer();
-    if (layer != nullptr
-        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
-      odb::Rect rect = obs->getBox();
-      xfm.apply(rect);
+    for (odb::Rect rect : placement_rects) {
       rect.moveDelta(-core.xMin(), -core.yMin());
       const GridRect grid_rect = gridCovering(rect);
       overlap_rects.push_back(grid_rect);
@@ -902,8 +887,7 @@ void Grid::visitCellPixels(
         }
       }
     }
-  }
-  if (!overlap_rects.empty()) {
+
     const GridX pad_left = padded ? padding_->padLeft(&cell) : GridX{0};
     const GridX pad_right = padded ? padding_->padRight(&cell) : GridX{0};
     if (pad_left > 0 || pad_right > 0) {
@@ -993,39 +977,28 @@ void Grid::visitCellBoundaryPixels(
     }
   };
 
-  odb::dbMaster* master = inst->getMaster();
-  auto obstructions = master->getObstructions();
-  bool have_obstructions = false;
-  const odb::Rect core = getCore();
-  const odb::dbTransform xfm = nodeTransform(cell, core);
-  for (dbBox* obs : obstructions) {
-    odb::dbTechLayer* layer = obs->getTechLayer();
-    if (layer != nullptr
-        && layer->getType() == odb::dbTechLayerType::Value::OVERLAP) {
-      have_obstructions = true;
-
-      odb::Rect rect = obs->getBox();
-      xfm.apply(rect);
+  if (inst != nullptr && inst->isRectilinear()) {
+    const odb::Rect core = getCore();
+    for (odb::Rect rect : inst->getPlacementRects(nodeTransform(cell, core))) {
       rect.moveDelta(-core.xMin(), -core.yMin());
-
-      GridRect grid_rect = gridCovering(rect);
+      const GridRect grid_rect = gridCovering(rect);
       visit(grid_rect.xlo, grid_rect.xhi, grid_rect.ylo, grid_rect.yhi);
     }
+    return;
   }
-  if (!have_obstructions) {
-    const auto grid_rect = gridCovering(&cell);
-    debugPrint(logger_,
-               DPL,
-               "hybrid",
-               1,
-               "Checking cell {} isHybrid {} in rows. Y start {} y end {}",
-               cell.getDbInst()->getName(),
-               cell.isHybrid(),
-               grid_rect.ylo,
-               grid_rect.yhi);
 
-    visit(grid_rect.xlo, grid_rect.xhi, grid_rect.ylo, grid_rect.yhi);
-  }
+  const auto grid_rect = gridCovering(&cell);
+  debugPrint(logger_,
+             DPL,
+             "hybrid",
+             1,
+             "Checking cell {} isHybrid {} in rows. Y start {} y end {}",
+             cell.getDbInst()->getName(),
+             cell.isHybrid(),
+             grid_rect.ylo,
+             grid_rect.yhi);
+
+  visit(grid_rect.xlo, grid_rect.xhi, grid_rect.ylo, grid_rect.yhi);
 }
 
 void Grid::paintPixel(Node* cell)
@@ -1133,7 +1106,7 @@ void Grid::paintCellPadding(Node* cell)
     return;
   }
   if (odb::dbInst* inst = cell->getDbInst();
-      inst != nullptr && hasOverlapObstructions(inst->getMaster())) {
+      inst != nullptr && inst->isRectilinear()) {
     visitCellPixels(*cell, true, [&](Pixel* pixel, const bool padded) {
       if (padded) {
         setPaddingReservedBy(pixel, cell);

@@ -3,10 +3,12 @@
 
 #include "dbMaster.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include "dbBlock.h"
 #include "dbBox.h"
@@ -302,7 +304,21 @@ dbIStream& operator>>(dbIStream& stream, _dbMaster& master)
   if (db->isSchema(kSchemaMasterEdgeType)) {
     stream >> *master.edge_types_tbl_;
   }
+  if (static_cast<_dbLib*>(master.getOwner())->tech_.isValid()) {
+    master.rebuildOverlapRects();
+  }
   return stream;
+}
+
+void _dbMaster::rebuildOverlapRects()
+{
+  overlap_rects_.clear();
+  for (dbBox* obs : pub(this)->getObstructions()) {
+    dbTechLayer* layer = obs->getTechLayer();
+    if (layer != nullptr && layer->getType() == dbTechLayerType::OVERLAP) {
+      overlap_rects_.push_back(obs->getBox());
+    }
+  }
 }
 
 dbObjectTable* _dbMaster::getObjectTable(dbObjectType type)
@@ -528,6 +544,26 @@ dbSet<dbPolygon> dbMaster::getPolygonObstructions() const
   return dbSet<dbPolygon>(master, master->pbox_itr_);
 }
 
+const std::vector<Rect>& dbMaster::getOverlapRects() const
+{
+  return impl(this)->overlap_rects_;
+}
+
+bool dbMaster::isRectilinear() const
+{
+  const std::vector<Rect>& rects = impl(this)->overlap_rects_;
+  if (rects.empty()) {
+    return false;
+  }
+  Rect boundary;
+  getPlacementBoundary(boundary);
+  const bool has_boundary_rect = std::ranges::any_of(
+      rects, [&](const Rect& r) { return r == boundary; });
+  const bool all_within_boundary = std::ranges::all_of(
+      rects, [&](const Rect& r) { return boundary.contains(r); });
+  return !(has_boundary_rect && all_within_boundary);
+}
+
 bool dbMaster::isFrozen() const
 {
   const _dbMaster* master = impl(this);
@@ -674,6 +710,9 @@ void dbMaster::transform(dbTransform& t)
 {
   for (dbBox* box : getObstructions()) {
     t.apply(impl(box)->shape_.rect);
+  }
+  for (Rect& rect : impl(this)->overlap_rects_) {
+    t.apply(rect);
   }
 
   for (dbMTerm* mterm : getMTerms()) {
@@ -850,6 +889,7 @@ void _dbMaster::collectMemInfo(MemInfo& info) const
   poly_box_tbl_->collectMemInfo(info.children["poly_box"]);
   antenna_pin_model_tbl_->collectMemInfo(info.children["antenna_pin_model"]);
   edge_types_tbl_->collectMemInfo(info.children["edge_types"]);
+  info.children["overlap_rects"].add(overlap_rects_);
 }
 
 }  // namespace odb

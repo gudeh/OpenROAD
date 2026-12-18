@@ -426,17 +426,7 @@ void PadPlacer::populateObstructions()
 std::optional<odb::Polygon> PadPlacer::getMasterOutline(
     odb::dbMaster* master) const
 {
-  std::vector<odb::Rect> master_obs;
-  for (auto* obs : master->getObstructions()) {
-    auto* layer = obs->getTechLayer();
-    if (layer != nullptr) {
-      if (layer->getType() != odb::dbTechLayerType::OVERLAP) {
-        continue;
-      }
-      master_obs.push_back(obs->getBox());
-    }
-  }
-
+  const std::vector<odb::Rect>& master_obs = master->getOverlapRects();
   if (master_obs.empty()) {
     return std::nullopt;
   }

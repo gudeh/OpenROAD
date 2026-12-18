@@ -10,8 +10,6 @@
 #include <vector>
 
 #include "odb/db.h"
-#include "odb/dbTransform.h"
-#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "odb/geom_boost.h"
 
@@ -371,40 +369,16 @@ bool Region::isOnInteriorWall(const odb::Rect& rect,
 
 Region getInstanceOutline(odb::dbInst* inst)
 {
-  odb::dbMaster* master = inst->getMaster();
-  const odb::dbTransform transform = inst->getTransform();
-
-  const auto is_overlap = [](odb::dbTechLayer* layer) {
-    return layer != nullptr
-           && layer->getType() == odb::dbTechLayerType::OVERLAP;
-  };
+  const std::vector<odb::Rect> rects = inst->getPlacementRects();
+  if (rects.size() == 1) {
+    return Region(rects.front());
+  }
 
   std::vector<odb::Polygon> shapes;
-  for (odb::dbPolygon* obstruction : master->getPolygonObstructions()) {
-    if (!is_overlap(obstruction->getTechLayer())) {
-      continue;
-    }
-    odb::Polygon polygon = obstruction->getPolygon();
-    transform.apply(polygon);
-    shapes.push_back(polygon);
-  }
-  // The decomposed halves of the polygons above are excluded, so a macro that
-  // draws its outline as plain rectangles is picked up here and one that draws
-  // a polygon is not counted twice.
-  for (odb::dbBox* obstruction :
-       master->getObstructions(/* include_decomposed_polygons */ false)) {
-    if (!is_overlap(obstruction->getTechLayer())) {
-      continue;
-    }
-    odb::Rect rect = obstruction->getBox();
-    transform.apply(rect);
+  shapes.reserve(rects.size());
+  for (const odb::Rect& rect : rects) {
     shapes.emplace_back(rect);
   }
-
-  if (shapes.empty()) {
-    return Region(inst->getBBox()->getBox());
-  }
-
   return Region(shapes);
 }
 

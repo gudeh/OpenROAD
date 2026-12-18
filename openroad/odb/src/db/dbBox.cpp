@@ -880,6 +880,9 @@ dbBox* dbBox::create(dbMaster* master,
   // link box to master
   box->next_box_ = master_impl->obstructions_;
   master_impl->obstructions_ = box->getOID();
+  if (layer->getType() == dbTechLayerType::OVERLAP) {
+    master_impl->overlap_rects_.emplace_back(x1, y1, x2, y2);
+  }
   return pub(box);
 }
 
@@ -932,6 +935,12 @@ dbBox* dbBox::create(dbPolygon* pbox, int x1, int y1, int x2, int y2)
   // link box to pin
   box->next_box_ = pbox_->boxes_;
   pbox_->boxes_ = box->getOID();
+  if (pbox_->flags_.owner_type == dbBoxOwner::MASTER) {
+    dbTechLayer* layer = pbox->getTechLayer();
+    if (layer != nullptr && layer->getType() == dbTechLayerType::OVERLAP) {
+      master->overlap_rects_.emplace_back(x1, y1, x2, y2);
+    }
+  }
   return pub(box);
 }
 

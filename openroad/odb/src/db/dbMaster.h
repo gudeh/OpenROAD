@@ -4,12 +4,14 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "dbCore.h"
 #include "dbHashTable.h"
 #include "odb/dbId.h"
 #include "odb/dbObject.h"
 #include "odb/dbTypes.h"
+#include "odb/geom.h"
 
 namespace odb {
 
@@ -52,6 +54,7 @@ class _dbMaster : public _dbObject
   bool operator!=(const _dbMaster& rhs) const { return !operator==(rhs); }
   dbObjectTable* getObjectTable(dbObjectType type);
   void collectMemInfo(MemInfo& info) const;
+  void rebuildOverlapRects();
 
   // PERSISTANT-MEMBERS
   dbMasterFlags flags_;
@@ -84,6 +87,7 @@ class _dbMaster : public _dbObject
   dbPolygonItr* pbox_itr_;
   dbBoxItr<8>* pbox_box_itr_;
   dbMPinItr* mpin_itr_;
+  std::vector<Rect> overlap_rects_;
 };
 
 dbOStream& operator<<(dbOStream& stream, const _dbMaster& master);

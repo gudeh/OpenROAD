@@ -25,7 +25,6 @@
 #include "infrastructure/network.h"
 #include "odb/db.h"
 #include "odb/dbTransform.h"
-#include "odb/dbTypes.h"
 #include "odb/geom.h"
 #include "util/journal.h"
 #include "util/symmetry.h"
@@ -214,26 +213,16 @@ void DetailedMgr::findBlockages(const bool includeRouteBlockages)
 
     // A rectilinear fixed instance blocks only its OVERLAP obstruction rects,
     // leaving its notches open for standard-cell segments.
-    bool have_overlap_obs = false;
-    if (odb::dbInst* inst = nd->getDbInst(); inst != nullptr) {
-      const odb::dbTransform xfm = inst->getTransform();
-      for (odb::dbBox* obs : inst->getMaster()->getObstructions()) {
-        odb::dbTechLayer* layer = obs->getTechLayer();
-        if (layer == nullptr
-            || layer->getType() != odb::dbTechLayerType::Value::OVERLAP) {
-          continue;
-        }
-        have_overlap_obs = true;
-        odb::Rect rect = obs->getBox();
-        xfm.apply(rect);
+    if (odb::dbInst* inst = nd->getDbInst();
+        inst != nullptr && inst->isRectilinear()) {
+      for (odb::Rect rect : inst->getPlacementRects()) {
         rect.moveDelta(-core.xMin(), -core.yMin());
         add_blockage_rect(DbuX{rect.xMin()},
                           DbuX{rect.xMax()},
                           DbuY{rect.yMin()},
                           DbuY{rect.yMax()});
       }
-    }
-    if (!have_overlap_obs) {
+    } else {
       add_blockage_rect(
           nd->getLeft(), nd->getRight(), nd->getBottom(), nd->getTop());
     }
